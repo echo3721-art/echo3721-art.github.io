@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hacker101 CTF — Postbook: all 7 flags</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wrap">
+
+<header class="site">
+  <span class="brand">echo6767</span>
+  <nav>
+    <a href="index.html">notes</a>
+    <a href="https://hackerone.com/echo6767">hackerone</a>
+  </nav>
+</header>
+
+<h1>Hacker101 CTF — Postbook: all 7 flags</h1>
+<p class="meta">
+  <span class="tag">broken access control</span><span class="tag">IDOR</span><span class="tag">PHP</span><br>
+  Level 7 · Easy · 4 pts per flag · ~2 hours
+</p>
+
+<p>Postbook is a small social posting app: sign up, write posts, mark them public or private. The whole level is a tour of <strong>broken access control</strong> — no memory corruption, no clever crypto, just "the server trusted something the client controls."</p>
+
+<p>Tools used: Brave DevTools (Network → <em>Edit and Resend</em> is enough), Burp Suite Community, and PowerShell <code>Invoke-WebRequest</code> for repeated requests.</p>
+
+<h2>1. Default credentials — <code>user</code> / <code>password</code></h2>
+<p>The login form accepts <code>user</code> : <code>password</code>. That account is seeded by the challenge author, and its profile page contains a flag.</p>
+<p><strong>Lesson:</strong> try the obvious credential pairs before anything clever. <code>admin/admin</code>, <code>user/password</code>, <code>test/test</code>.</p>
+
+<h2>2. IDOR — read someone else's private post</h2>
+<p>After registering, your first post is <code>view.php?id=1</code>. Change it to <code>id=2</code>:</p>
+<pre><code>GET /index.php?page=view.php&amp;id=2</code></pre>
+<p>The page renders another user's <strong>private</strong> post and prints a flag. There is no ownership check at all — the query is effectively <code>SELECT * FROM posts WHERE id = ?</code> with no <code>AND author = ?</code>.</p>
+
+<h2>3. IDOR again — the hint is arithmetic</h2>
+<p>A seeded post body contains the hint <code>189*5</code>. Compute it: <code>945</code>.</p>
+<pre><code>GET /index.php?page=view.php&amp;id=945</code></pre>
+<p>Flag. This one exists to teach that <strong>IDOR is not "1, 2, 3"</strong> — IDs can be sparse, and the hint tells you where to look instead of brute-forcing.</p>
+
+<h2>4. Hidden field tampering — post as the admin</h2>
+<p><code>create.php</code> renders:</p>
+<pre><code>&lt;input type="hidden" name="user_id" value="2"&gt;</code></pre>
+<p>The server takes <code>user_id</code> from the POST body, not from the session. Change it to <code>1</code> (the admin) and submit:</p>
+<pre><code>POST /index.php?page=create.php
+title=hi&amp;body=hi&amp;user_id=1&amp;public=1</code></pre>
+<p>The post is created under the admin's account and the confirmation page hands over a flag.</p>
+<p><strong>Lesson:</strong> any parameter the browser sends is attacker-controlled. <code>user_id</code>, <code>role</code>, <code>is_admin</code>, <code>price</code> — hidden inputs are just text.</p>
+
+<h2>5. Missing function-level access control — edit the admin's post</h2>
+<p><code>edit.php?id=1</code> loads the edit form for the <em>admin's</em> post while you are logged in as a normal user, and <code>POST edit.php?id=1</code> actually saves it. The server checks "are you logged in", never "do you own this post".</p>
+<p>The flag appears on the redirect after a successful save.</p>
+<p><strong>Lesson:</strong> authentication is not authorization. Every object access needs a server-side ownership check, on <strong>every</strong> verb — GET, POST, PUT, DELETE.</p>
+
+<h2>6. Cookie forgery — <code>id=md5(uid)</code>, unsalted</h2>
+<p>The session is a single cookie:</p>
+<pre><code>Cookie: id=c81e728d9d4c2f636f067f89cc14862c</code></pre>
+<p>That is <code>md5('2')</code> — your user id, hashed with no secret, no salt, no HMAC. Compute the neighbours:</p>
+<table>
+  <thead><tr><th>uid</th><th>md5</th></tr></thead>
+  <tbody>
+    <tr><td>1 (admin)</td><td><code>c4ca4238a0b923820dcc509a6f75849b</code></td></tr>
+    <tr><td>2</td><td><code>c81e728d9d4c2f636f067f89cc14862c</code></td></tr>
+  </tbody>
+</table>
+<p>Send <code>id=c4ca4238a0b923820dcc509a6f75849b</code> and you are the admin. The index page greets you as <code>admin</code> and prints a flag.</p>
+<p><strong>Lesson:</strong> a cookie value must be signed server-side with a secret (HMAC), or be a random session id stored server-side. A hash of a guessable value is not a signature.</p>
+
+<h2>7. <code>delete.php</code> — the id is md5'd, so shift the input</h2>
+<p>Deleting your own post sends:</p>
+<pre><code>GET /index.php?page=delete.php&amp;id=&lt;md5 of post id&gt;</code></pre>
+<p>The app hashes whatever you give it and deletes the row. Give it <code>md5('2')</code> — the admin's post — and it deletes <em>their</em> post, then renders a flag.</p>
+<p><strong>Lesson:</strong> obfuscating an identifier is not access control. Hashing the parameter only makes it look unfriendly; it changed nothing about who is allowed to delete what.</p>
+
+<h2>What the level is really teaching</h2>
+<table>
+  <thead><tr><th>#</th><th>Bug class</th><th>Root cause</th><th>Fix</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td>Default credentials</td><td>seeded account</td><td>no shipped accounts, force reset</td></tr>
+    <tr><td>2, 3, 7</td><td>IDOR</td><td>object fetched by id, no owner check</td><td><code>WHERE id=? AND owner=?</code>, or UUID + ACL</td></tr>
+    <tr><td>4</td><td>Mass assignment</td><td>server reads <code>user_id</code> from the request</td><td>bind whitelisted fields only; owner from session</td></tr>
+    <tr><td>5</td><td>Missing function-level AC</td><td>no ownership check on edit/delete</td><td>centralized per-object, per-verb authorization</td></tr>
+    <tr><td>6</td><td>Weak session token</td><td><code>md5(uid)</code>, unsalted</td><td>random 128-bit id, server-side store, HttpOnly / Secure / SameSite</td></tr>
+  </tbody>
+</table>
+
+<blockquote>Six different flags, one sentence: <strong>the server believed the client.</strong></blockquote>
+
+<h2>Reproducing it yourself</h2>
+<ol>
+  <li>Open <a href="https://ctf.hacker101.com/ctf">ctf.hacker101.com/ctf</a>, pick Postbook, hit <strong>Start</strong> (the instance takes ~50 seconds to boot).</li>
+  <li>Register an account and write one post, so you own <code>id=1</code>.</li>
+  <li>Work through the IDs above in DevTools → Network → right-click → <em>Edit and Resend</em>.</li>
+  <li>For the cookie flag: DevTools → Application → Cookies → edit <code>id</code>.</li>
+  <li>Submit each flag at <a href="https://ctf.hacker101.com/ctf/submit_flag">ctf.hacker101.com/ctf/submit_flag</a> — 64 hex characters, the <code>^FLAG^</code> / <code>$FLAG$</code> wrapper is optional.</li>
+</ol>
+<p>Touch only the <code>*.ctf.hacker101.com</code> instance. It is the only thing you are authorised to test.</p>
+
+<hr>
+<p class="meta">Written while completing the level. Corrections welcome.</p>
+
+<footer>
+  <a href="index.html">← all notes</a>
+</footer>
+
+</div>
+</body>
+</html>
